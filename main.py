@@ -21,19 +21,21 @@ logging.basicConfig(
 logger = logging.getLogger("MultiBotManager")
 
 # ---------------------------------------------------------
-# Environment & Multiple Token Support
+# Environment & Multiple Token Parsing
 # ---------------------------------------------------------
 PORT = int(os.getenv("PORT", "8080"))
 
-# Parse comma-separated tokens from DISCORD_TOKENS (or single DISCORD_TOKEN as fallback)
+# Supports comma-separated tokens for 10+ bots
 RAW_TOKENS = os.getenv("DISCORD_TOKENS") or os.getenv("DISCORD_TOKEN", "")
 BOT_TOKENS = [t.strip() for t in RAW_TOKENS.split(",") if t.strip()]
 
 if not BOT_TOKENS:
-    logger.critical("No bot tokens found! Set DISCORD_TOKENS or DISCORD_TOKEN in environment variables.")
+    logger.critical("No tokens provided! Set DISCORD_TOKENS with comma-separated bot tokens.")
     sys.exit(1)
 
-# Default Config Data
+logger.info(f"Loaded {len(BOT_TOKENS)} bot token(s) for execution.")
+
+# Default Configuration Structures
 DEFAULT_PROFILES = {
     1: {"name": "Laughter", "emojis": ["😂", "🤣", "💀", "😭"]},
     2: {"name": "Hype", "emojis": ["🔥", "⚡", "🚀", "🙌"]},
@@ -49,7 +51,7 @@ DEFAULT_PROMPTS = [
 ]
 
 # ---------------------------------------------------------
-# Database Handler (Per-Bot Isolated Tables or Files)
+# Database Initialization & Management
 # ---------------------------------------------------------
 async def init_db(db_path: str):
     async with aiosqlite.connect(db_path) as db:
@@ -107,13 +109,25 @@ async def ensure_guild_defaults(db_path: str, guild_id: int):
                 await db.commit()
 
 # ---------------------------------------------------------
-# Custom Bot Class to Encapsulate Instance State
+# Memory-Optimized Discord Bot Class
 # ---------------------------------------------------------
-class EngagementBot(commands.Bot):
+class MemoryOptimizedEngagementBot(commands.Bot):
     def __init__(self, bot_index: int, token: str):
+        # Explicitly configure lightweight intents
         intents = discord.Intents.default()
         intents.message_content = True
-        super().__init__(command_prefix="!", intents=intents, help_command=None)
+        intents.members = False
+        intents.presences = False
+
+        super().__init__(
+            command_prefix="!",
+            intents=intents,
+            help_command=None,
+            # RAM Optimizations for 10+ Instances
+            max_messages=50,                           # Caps message cache from 1000 down to 50
+            chunk_guilds_at_startup=False,             # Disables caching whole member lists on start
+            member_cache_flags=discord.MemberCacheFlags.none() # Disables member object caching in RAM
+        )
         
         self.bot_index = bot_index
         self.token = token
@@ -121,7 +135,7 @@ class EngagementBot(commands.Bot):
         self.channel_cooldowns = {}
         self.reacted_messages = set()
 
-        self.setup_commands()
+        self.setup_handlers()
 
     async def setup_hook(self):
         await init_db(self.db_path)
@@ -155,17 +169,17 @@ class EngagementBot(commands.Bot):
         elif msg_count >= quiet_t: return "QUIET", msg_count, 0.4
         else: return "INACTIVE", msg_count, 0.0
 
-    def setup_commands(self):
+    def setup_handlers(self):
         @self.event
         async def on_ready():
-            logger.info(f"[Bot #{self.bot_index}] Logged in as {self.user} (ID: {self.user.id})")
+            logger.info(f"[Bot #{self.bot_index}] Online as {self.user} (ID: {self.user.id})")
             for guild in self.guilds:
                 await ensure_guild_defaults(self.db_path, guild.id)
             try:
                 synced = await self.tree.sync()
                 logger.info(f"[Bot #{self.bot_index}] Synced {len(synced)} command(s).")
             except Exception as e:
-                logger.error(f"[Bot #{self.bot_index}] Sync error: {e}")
+                logger.error(f"[Bot #{self.bot_index}] Sync failed: {e}")
 
         @self.event
         async def on_message(message: discord.Message):
@@ -208,7 +222,8 @@ class EngagementBot(commands.Bot):
                 return
 
             self.reacted_messages.add(message.id)
-            if len(self.reacted_messages) > 1000: self.reacted_messages.pop()
+            if len(self.reacted_messages) > 200: # Tight cache limit per bot
+                self.reacted_messages.pop()
 
             async with aiosqlite.connect(self.db_path) as db:
                 async with db.execute("SELECT emojis FROM reaction_profiles WHERE guild_id = ?", (guild_id,)) as cursor:
@@ -228,11 +243,58 @@ class EngagementBot(commands.Bot):
 
             asyncio.create_task(delayed_react())
 
-        # Slash Commands
+        # Slash Commands Group
         engage_group = app_commands.Group(name="engage", description="Manage engagement settings.")
 
-        @engage_group.command(name="status", description="Check status.")
+        @engage_group.command(name="status", description="View bot status and memory allocation.")
         @app_commands.checks.has_permissions(manage_guild=True)
+        async def status(interaction: discord.Interaction):
+            state, msg_count, _ = await self.get_activity_state(interaction.guild_id)
+            embed = discord.Embed(title=f"⚙️ Status ({self.user.name})", color=discord.Color.blue())
+            embed.add_field(name="Instance ID", value=f"Bot #{self.bot_index}", inline=True)
+            embed.add_field(name="Activity Level", value=f"**{state}** ({msg_count} msgs/15m)", inline=True)
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+
+        self.tree.add_command(engage_group)
+
+# ---------------------------------------------------------
+# Web Server Ping Handler (Keeps All 10+ Bots Alive)
+# ---------------------------------------------------------
+async def handle_ping(request):
+    bot_count = len(request.app["bots"])
+    return web.Response(text=f"Multi-bot system active. {bot_count} bot instance(s) running smoothly.", status=200)
+
+async def start_web_server(bots):
+    app = web.Application()
+    app["bots"] = bots
+    app.router.add_get("/", handle_ping)
+    app.router.add_get("/health", handle_ping)
+    
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+    logger.info(f"Shared HTTP Web Server initialized on port {PORT}")
+
+# ---------------------------------------------------------
+# Concurrent Application Runner
+# ---------------------------------------------------------
+async def main():
+    bots = [MemoryOptimizedEngagementBot(idx + 1, token) for idx, token in enumerate(BOT_TOKENS)]
+    
+    # Start Keep-Alive Server
+    await start_web_server(bots)
+
+    # Launch all 10+ bots concurrently on single loop
+    logger.info(f"Initializing startup for {len(bots)} memory-optimized bot(s)...")
+    await asyncio.gather(*(bot.start(bot.token) for bot in bots))
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        logger.info("Multi-bot process interrupted. Graceful shutdown executed.")
+rue)
         async def status(interaction: discord.Interaction):
             state, msg_count, _ = await self.get_activity_state(interaction.guild_id)
             embed = discord.Embed(title=f"⚙️ Status ({self.user.name})", color=discord.Color.blue())
