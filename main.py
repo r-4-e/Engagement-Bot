@@ -294,7 +294,7 @@ if __name__ == "__main__":
         asyncio.run(main())
     except KeyboardInterrupt:
         logger.info("Multi-bot process interrupted. Graceful shutdown executed.")
-rue)
+        
         async def status(interaction: discord.Interaction):
             state, msg_count, _ = await self.get_activity_state(interaction.guild_id)
             embed = discord.Embed(title=f"⚙️ Status ({self.user.name})", color=discord.Color.blue())
