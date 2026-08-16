@@ -243,17 +243,86 @@ class MemoryOptimizedEngagementBot(commands.Bot):
 
             asyncio.create_task(delayed_react())
 
-        # Slash Commands Group
+                # Slash Commands
         engage_group = app_commands.Group(name="engage", description="Manage engagement settings.")
 
-        @engage_group.command(name="status", description="View bot status and memory allocation.")
+        @engage_group.command(name="status", description="View bot status.")
         @app_commands.checks.has_permissions(manage_guild=True)
         async def status(interaction: discord.Interaction):
             state, msg_count, _ = await self.get_activity_state(interaction.guild_id)
+            
+            async with aiosqlite.connect(self.db_path) as db:
+                async with db.execute(
+                    "SELECT enabled, base_probability, cooldown_seconds FROM guild_settings WHERE guild_id = ?",
+                    (interaction.guild_id,)
+                ) as cursor:
+                    row = await cursor.fetchone()
+                    enabled, prob, cooldown = row if row else (1, 1.0, 6)
+
             embed = discord.Embed(title=f"⚙️ Status ({self.user.name})", color=discord.Color.blue())
             embed.add_field(name="Instance ID", value=f"Bot #{self.bot_index}", inline=True)
             embed.add_field(name="Activity Level", value=f"**{state}** ({msg_count} msgs/15m)", inline=True)
+            embed.add_field(name="Probability", value=f"{int(prob * 100)}%", inline=True)
+            embed.add_field(name="Cooldown", value=f"{cooldown}s", inline=True)
+            embed.add_field(name="Enabled", value="Yes" if enabled else "No", inline=True)
             await interaction.response.send_message(embed=embed, ephemeral=True)
+
+        @engage_group.command(name="probability", description="Set reaction probability percentage (1-100).")
+        @app_commands.checks.has_permissions(manage_guild=True)
+        async def set_probability(interaction: discord.Interaction, percent: int):
+            if percent < 1 or percent > 100:
+                await interaction.response.send_message("Please provide a percentage between 1 and 100.", ephemeral=True)
+                return
+            
+            prob_val = percent / 100.0
+            async with aiosqlite.connect(self.db_path) as db:
+                await db.execute(
+                    "UPDATE guild_settings SET base_probability = ? WHERE guild_id = ?",
+                    (prob_val, interaction.guild_id)
+                )
+                await db.commit()
+            
+            await interaction.response.send_message(f"✅ Reaction probability set to **{percent}%**.", ephemeral=True)
+
+        @engage_group.command(name="cooldown", description="Set reaction cooldown in seconds.")
+        @app_commands.checks.has_permissions(manage_guild=True)
+        async def set_cooldown(interaction: discord.Interaction, seconds: int):
+            if seconds < 1:
+                await interaction.response.send_message("Cooldown must be at least 1 second.", ephemeral=True)
+                return
+            
+            async with aiosqlite.connect(self.db_path) as db:
+                await db.execute(
+                    "UPDATE guild_settings SET cooldown_seconds = ? WHERE guild_id = ?",
+                    (seconds, interaction.guild_id)
+                )
+                await db.commit()
+            
+            await interaction.response.send_message(f"✅ Channel cooldown set to **{seconds} seconds**.", ephemeral=True)
+
+        @engage_group.command(name="channel", description="Toggle reactions in this channel.")
+        @app_commands.checks.has_permissions(manage_guild=True)
+        async def toggle_channel(interaction: discord.Interaction):
+            guild_id = interaction.guild_id
+            channel_id = interaction.channel_id
+            
+            async with aiosqlite.connect(self.db_path) as db:
+                async with db.execute(
+                    "SELECT 1 FROM enabled_channels WHERE guild_id = ? AND channel_id = ?",
+                    (guild_id, channel_id)
+                ) as cursor:
+                    exists = await cursor.fetchone()
+                
+                if exists:
+                    await db.execute("DELETE FROM enabled_channels WHERE guild_id = ? AND channel_id = ?", (guild_id, channel_id))
+                    msg = "❌ Reactions **disabled** in this channel."
+                else:
+                    await db.execute("INSERT INTO enabled_channels (guild_id, channel_id) VALUES (?, ?)", (guild_id, channel_id))
+                    msg = "✅ Reactions **enabled** in this channel."
+                
+                await db.commit()
+            
+            await interaction.response.send_message(msg, ephemeral=True)
 
         self.tree.add_command(engage_group)
 
